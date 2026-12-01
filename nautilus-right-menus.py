@@ -3,10 +3,10 @@
 
 设计要点
 --------
-1. **与 Thunar 的 uca.xml 共用同一套执行入口 `~/.local/bin/fm-act`**。
-   Thunar 侧的动作命令是 `fm-act term %F` / `fm-act edit /usr/bin/code %F` 等，
-   本扩展调用完全相同的子命令，因此两个文件管理器的行为不会漂移。
-   换程序、改参数只需动 fm-act 一处。
+1. **外部程序动作的实现全部在本文件内**。早期版本把它们放在 `~/.local/bin/fm-act`
+   （与当时的 Thunar uca.xml 共用一套入口），但 Thunar 卸载后 fm-act 只剩本扩展
+   一个调用方，跨进程传参反而多一层故障点。现在 action 表、执行细节、路径处理
+   都在这里，换程序、改参数只动本文件一处。
 
 2. **按二进制存在性过滤菜单项**。历史上出现过「gitg / gThumb 卸载后右键残留」
    的问题（见 eXile 文档 `thunar-右键移除gitg-gthumb-2026-11-13.md`）。
@@ -17,11 +17,10 @@
 """
 import logging
 import os
+import re
 import shlex
 import subprocess
-from urllib.parse import unquote, urlparse
-
-FM_ACT = os.path.expanduser("~/.local/bin/fm-act")
+from urllib.parse import quote, unquote, urlparse
 
 
 def _load_shell_env():
@@ -101,24 +100,24 @@ if os.environ.get("NAUTILUS_DEBUG", "False") == "True":
 
 
 # ---------------------------------------------------------------------------
-# 外部程序动作表：与 Thunar uca.xml 一一对应
+# 外部程序动作表
 #
 #   label   右键菜单文案
-#   kind    fm-act 子命令：term / warp / edit / open
+#   kind    行为类型，决定命令行怎么拼（见 _build_argv）
 #   binary  目标程序（不存在则整条不显示）
 #   tip     悬停说明
 #
-# 平铺顺序 = RUN → EDIT → VIEW，与 Thunar 现状一致（Run in / Edit in 不平铺成子菜单）。
+# 平铺顺序 = RUN → EDIT → VIEW，不平铺成子菜单。
 # ---------------------------------------------------------------------------
 EXTERNAL_ITEMS = [
     ("Run in Ghostty", "term", "ghostty", "在所在目录打开 Ghostty"),
     ("Run in Warp", "warp", "warp-terminal", "在所在目录新开 Warp 窗口（深链）"),
     ("Edit in VSCode", "edit", "code", "VS Code (OSS) 打开所在目录"),
-    ("Edit in Zed", "edit", "zeditor", "Zed 打开该文件"),
+    ("Edit in Zed", "edit_file", "zeditor", "Zed 打开该文件"),
     ("View in gThumb", "open", "gthumb", "gThumb 打开所在目录"),
 ]
 
-# 允许「复制内容」的 MIME：与 fm-act 的判定保持一致
+# 允许「复制内容」的 MIME：text/* 由前缀判断，其余按精确类型
 COPY_CONTENT_MIMES = [
     "application/x-shellscript",
     "application/json",
@@ -134,6 +133,76 @@ def _which(binary):
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return None
+
+
+def _dir_of(path):
+    """文件 → 所在目录；目录 → 自身。"""
+    return path if os.path.isdir(path) else os.path.dirname(path)
+
+
+def _warp_scheme():
+    """从 Warp 自己的 desktop 项读出 URL scheme（随 channel 变化，不能写死）。
+
+    Warp 的深链解析会硬校验 scheme == ChannelState::url_scheme()，
+    不匹配只记一条 warn 然后忽略：
+      stable → warp     oss → warposs     preview → warppreview
+      dev    → warpdev  local → warplocal   integration → warpintegration
+    """
+    candidates = [
+        "/usr/share/applications/dev.warp.Warp.desktop",
+        os.path.join(
+            os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+            "applications/dev.warp.Warp.desktop",
+        ),
+    ]
+    for f in candidates:
+        if not os.path.isfile(f):
+            continue
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    m = re.match(r"^MimeType=.*x-scheme-handler/([A-Za-z0-9]+)", line)
+                    if m:
+                        return m.group(1)
+        except OSError:
+            continue
+    return "warp"
+
+
+def _build_argv(kind, binary, path):
+    """按行为类型拼出最终命令行。
+
+    kind:
+      term       终端在所在目录打开
+      warp       Warp 深链，在所在目录新开窗口
+      edit       编辑器打开所在目录（-n 新窗口）
+      edit_file  编辑器直接打开目标文件（-n 新窗口）
+      open       查看器打开所在目录
+    """
+    if kind == "term":
+        # ghostty 只认绝对路径；且必须用 `--k=v` 形式，`--working-directory dir`
+        # 里的空格分隔会被静默忽略并回落成继承当前进程 cwd。
+        return [binary, f"--working-directory={_dir_of(path)}"]
+
+    if kind == "warp":
+        # Warp 没有 --working-directory / -C 之类的启动参数，且把命令行参数一律当成
+        # URL：直接传目录只会落到「已有窗口加一个 tab」。要在指定目录**开新窗口**
+        # 只能发自定义协议深链：<scheme>://action/new_window?path=<绝对路径>
+        # 源码依据 app/src/uri/mod.rs 的 Action::NewWindow -> open_file(None, path)
+        # -> root_view:open_new_from_path。仓库里已有实例时由 D-Bus 转发给旧进程。
+        target = os.path.abspath(_dir_of(path))
+        return [binary, f"{_warp_scheme()}://action/new_window?path={quote(target, safe='/')}"]
+
+    if kind == "edit":
+        return [binary, "-n", _dir_of(path)]
+
+    if kind == "edit_file":
+        return [binary, "-n", path]
+
+    if kind == "open":
+        return [binary, _dir_of(path)]
+
+    raise ValueError(f"未知的动作类型: {kind}")
 
 
 class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
@@ -245,7 +314,7 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
     # -- 外部程序动作 ------------------------------------------------------
     def _build_external_items(self, files, mkname):
         """生成平铺的外部程序菜单项；单选用文件路径，多选时取首个。"""
-        if not files or not os.path.exists(FM_ACT):
+        if not files:
             return []
 
         path = self._local_path(files[0])
@@ -259,7 +328,7 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
                 continue  # 目标程序不存在 → 不生成死条目
 
             item = Nautilus.MenuItem(name=mkname(f"ext_{kind}_{binary}"), label=label, tip=tip)
-            item.connect("activate", self._run_fm_act, kind, binpath, path)
+            item.connect("activate", self._run_external, kind, binpath, path)
             items.append(item)
         return items
 
@@ -267,25 +336,36 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
     def _local_path(fileinfo):
         """取文件的本地绝对路径；非本地（GVfs 远程、trash）返回 None。"""
         loc = fileinfo.get_location()
-        # 有 native 路径才交给 fm-act（它只认本地路径）
+        # 只有 native 路径才能交给外部程序（非本地 URI 传不过去）
         try:
             p = loc.get_path()
         except Exception:
             p = None
         return p
 
-    def _run_fm_act(self, menu, kind, binpath, path):
-        """通过 fm-act 执行，保证与 Thunar 的 uca.xml 行为完全一致。"""
-        if kind in ("edit", "open"):
-            argv = [FM_ACT, kind, binpath, path]
-        else:  # term / warp 只接受路径
-            argv = [FM_ACT, kind, path]
+    def _run_external(self, menu, kind, binpath, path):
+        """启动外部程序动作。"""
+        argv = _build_argv(kind, binpath, path)
 
         cwd = path if os.path.isdir(path) else os.path.dirname(path)
         try:
             subprocess.Popen(argv, cwd=cwd or os.path.expanduser("~"), start_new_session=True)
         except OSError as e:
-            logging.error("fm-act 启动失败（%s）：%s", " ".join(argv), e)
+            logging.error("启动失败（%s）：%s", " ".join(argv), e)
+            self._notify(f"{os.path.basename(binpath)} 启动失败", str(e))
+
+    @staticmethod
+    def _notify(title, message):
+        """桌面通知（Nautilus 里 stderr 不可见，出错要另行告知用户）。"""
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "Nautilus", title, message],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
 
     # -- Copy 子菜单 -------------------------------------------------------
     def _build_copy_menu(self, files, mkname):

@@ -17,8 +17,8 @@ Nautilus 自带「Scripts」机制（`~/.local/share/nautilus/scripts/`），但
 `-w 4`），Nautilus 不等结果，不会卡窗口；结束/失败后用 `notify-send` 弹桌面通知，
 完整输出留在 `~/.cache/md2docx-nautilus/run-*.log`（留最近 20 份）。
 
-不经过 `fm-act`：fm-act 是「用某个程序打开路径」这类动作的统一入口；本动作是
-「跑一次批处理并回来报告结果」，语义不同，逻辑放在扩展里更直接。
+不与外部程序动作共用入口：后者是「用某个程序打开路径」（见 nautilus-right-menus.py
+的 _build_argv），本动作是「跑一次批处理并回来报告结果」，语义不同，逻辑放在扩展里更直接。
 """
 import logging
 import os

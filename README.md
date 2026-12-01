@@ -24,32 +24,33 @@ nautilus -q && nautilus &
 
 ---
 
-## 架构：动作表 + 统一入口 fm-act
+## 架构：动作表 + 本文件内的执行逻辑
 
-外部程序动作（Edit in / Run in / View in）不在扩展里直接拼命令，而是统一交给
-`~/.local/bin/fm-act` 执行：
+外部程序动作（Edit in / Run in / View in）的定义与执行逻辑**全部在 `nautilus-right-menus.py` 内**：
 
 ```
-Nautilus 扩展  ──►  ~/.local/bin/fm-act  ──►  ghostty / code / zeditor / gthumb ...
+EXTERNAL_ITEMS  ──►  _build_argv()  ──►  ghostty / code / zeditor / gthumb ...
+   动作表              命令行拼装
 ```
 
 - **动作定义**集中在扩展顶部的 `EXTERNAL_ITEMS` 表里（一行一个动作）。
-- **执行细节**（`-n` 参数、工作目录、深链格式）集中在 `fm-act` 里。
-- 两边通过 `fm-act <子命令> <程序> <路径>` 通信，改程序或改参数只动一处。
+- **执行细节**（`-n` 参数、工作目录、深链格式）集中在 `_build_argv()` 里。
+- 改程序或改参数只动本文件一处，不需要同步两处。
 
-`fm-act` 的子命令：
+> **历史**：早期版本把执行逻辑放在 `~/.local/bin/fm-act`，与当时的 Thunar `uca.xml` 共用一套入口。
+> Thunar 卸载后 `fm-act` 只剩本扩展一个调用方，跨进程传参反而多一层故障点（曾出现过
+> `case "$bin" in zeditor)` 匹配绝对路径永远不命中、导致 Zed 直开文件的特判静默失效），
+> 因此已整体收回本文件，`fm-act` 已废弃。
 
-| 子命令 | 用法 | 说明 |
-|--------|------|------|
-| `edit` | `fm-act edit <程序> <路径>` | 打开路径**所在目录**；只有 `zeditor` 直开目标文件本身 |
-| `open` | `fm-act open <程序> <路径>` | 程序打开路径所在目录 |
-| `term` | `fm-act term <路径>` | Ghostty 在所在目录打开 |
-| `warp` | `fm-act warp <路径>` | Warp 在所在目录开新窗口（走 `warp://` 深链） |
-| `copy` | `fm-act copy path\|name\|stem\|dir\|content <路径...>` | 写入剪贴板与主选择区 |
+`_build_argv()` 支持的行为类型：
 
-> ⚠️ `fm-act` 的 `edit` 分支用 `case "$(basename -- "$bin")"` 匹配程序名。
-> 传进来的是绝对路径（`/usr/bin/zeditor`），若直接写 `case "$bin" in zeditor)` 则**永远匹配不上**，
-> 「直开文件」的特判会静默失效。
+| kind | 拼出的命令行 | 说明 |
+|------|--------------|------|
+| `term` | `<ghostty> --working-directory=<目录>` | 终端在所在目录打开 |
+| `warp` | `<warp-terminal> <scheme>://action/new_window?path=<目录>` | Warp 深链，在所在目录新开窗口 |
+| `edit` | `<code> -n <目录>` | 编辑器打开所在目录 |
+| `edit_file` | `<zeditor> -n <路径>` | 编辑器直开目标文件本身 |
+| `open` | `<gthumb> <目录>` | 查看器打开所在目录 |
 
 ---
 
@@ -111,7 +112,7 @@ Nautilus 扩展  ──►  ~/.local/bin/fm-act  ──►  ghostty / code / zed
 - 如果想要「在现有窗口加 tab」的行为，把 URL 改成 `warp://action/new_tab?path=<dir>` 即可。
 - 对文件右键时传 `warp://action/new_window?path=<文件路径>`，Warp 会 fallback 到**文件所在目录**作为新窗口的工作目录。
 - `/usr/bin/warp-terminal` 是个 Bash wrapper，实际调用 `/opt/warpdotdev/warp-terminal/warp`。同一个二进制默认进入 Oz CLI 模式，但只要第一个参数是 `warp://` URL，就会被分派到 URL handler（走 GUI）。
-- scheme 随安装的 channel 变化（stable → `warp`，oss → `warposs`，preview → `warppreview`…），所以 `fm-act` 直接读 Warp 自己 desktop 项的 `MimeType` 声明，不写死。
+- scheme 随安装的 channel 变化（stable → `warp`，oss → `warposs`，preview → `warppreview`…），所以 `_warp_scheme()` 直接读 Warp 自己 desktop 项的 `MimeType` 声明，不写死。
 - `warp agent ...` 子命令（`agent run` 等）与本菜单无关，那是另一套 Oz agent 功能。
 
 ### 3. 在 VS Code 中编辑（Edit in VSCode）
@@ -165,7 +166,6 @@ Nautilus 扩展  ──►  ~/.local/bin/fm-act  ──►  ghostty / code / zed
 |------|------|
 | 文件管理器 | GNOME Nautilus **4.x**（声明 `Nautilus 4.1` API） |
 | Python 绑定 | `python-nautilus` / `nautilus-python`（由发行版提供） |
-| 统一入口 | `~/.local/bin/fm-act`（必须存在且可执行，否则外部动作菜单整体不显示） |
 | 外部程序 | 下表中的可执行文件需已安装 |
 
 检查命令是否在 PATH 或固定路径：
@@ -193,7 +193,7 @@ EXTERNAL_ITEMS = [
 ]
 ```
 
-四个字段分别是：**菜单文案** / **fm-act 子命令** / **目标程序名**（`which` 用的名字，不是路径）/ **悬停提示**。
+四个字段分别是：**菜单文案** / **行为类型**（`term`/`warp`/`edit`/`edit_file`/`open`，见 `_build_argv()`）/ **目标程序名**（`which` 用的名字，不是路径）/ **悬停提示**。
 
 改完保存并重启 Nautilus。
 
@@ -222,17 +222,11 @@ extensions/
 ├── nautilus-da-actions.py        # DA-* 图片原图查看动作（部署副本）
 ```
 
-相关但在项目外的文件：
-
 ```
-~/.local/bin/fm-act               # 外部程序动作的统一执行入口
-```
-
----
 
 ## 改进备忘
 
 - [x] 全部外部程序（Ghostty / Warp / VSCode / Zed / gThumb）：支持右键文件。
 - [x] 按目标程序是否存在过滤菜单项，卸载后不残留死条目。
 - [x] **只有 Zed 直开文件本身**；VS Code / Ghostty / Warp / gThumb 一律以**所在目录**为入口。
-- [ ] 把 `EXTERNAL_ITEMS` 与 `fm-act` 的动作定义合并到单一配置文件（消除两处维护）。
+- [x] 外部程序动作的**定义与执行逻辑全部收进本项目**，不再依赖 `~/.local/bin/fm-act` 等外部脚本（已废弃）。
