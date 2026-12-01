@@ -4,7 +4,7 @@
 设计要点
 --------
 1. **与 Thunar 的 uca.xml 共用同一套执行入口 `~/.local/bin/fm-act`**。
-   Thunar 侧的动作命令是 `fm-act term %F` / `fm-act edit /usr/bin/cursor %F` 等，
+   Thunar 侧的动作命令是 `fm-act term %F` / `fm-act edit /usr/bin/code %F` 等，
    本扩展调用完全相同的子命令，因此两个文件管理器的行为不会漂移。
    换程序、改参数只需动 fm-act 一处。
 
@@ -113,7 +113,7 @@ if os.environ.get("NAUTILUS_DEBUG", "False") == "True":
 EXTERNAL_ITEMS = [
     ("Run in Ghostty", "term", "ghostty", "在所在目录打开 Ghostty"),
     ("Run in Warp", "warp", "warp-terminal", "在所在目录新开 Warp 窗口（深链）"),
-    ("Edit in Cursor", "edit", "cursor", "Cursor 打开所在目录"),
+    ("Edit in VSCode", "edit", "code", "VS Code (OSS) 打开所在目录"),
     ("Edit in Zed", "edit", "zeditor", "Zed 打开该文件"),
     ("View in gThumb", "open", "gthumb", "gThumb 打开所在目录"),
 ]
