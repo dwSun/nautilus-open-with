@@ -1,9 +1,27 @@
 #!/usr/bin/python3
+"""Nautilus 右键核心菜单（Edit in / Run in / Copy / View in）。
+
+设计要点
+--------
+1. **与 Thunar 的 uca.xml 共用同一套执行入口 `~/.local/bin/fm-act`**。
+   Thunar 侧的动作命令是 `fm-act term %F` / `fm-act edit /usr/bin/cursor %F` 等，
+   本扩展调用完全相同的子命令，因此两个文件管理器的行为不会漂移。
+   换程序、改参数只需动 fm-act 一处。
+
+2. **按二进制存在性过滤菜单项**。历史上出现过「gitg / gThumb 卸载后右键残留」
+   的问题（见 eXile 文档 `thunar-右键移除gitg-gthumb-2026-11-13.md`）。
+   这里对每个动作先检查目标程序是否存在，不存在就不生成菜单项，
+   避免再次出现点了报错的死条目。
+
+3. **DA-* 动作不在这里**，见 `nautilus-DAs/`（项目专属、随用随删的那一类）。
+"""
 import logging
 import os
 import shlex
 import subprocess
 from urllib.parse import unquote, urlparse
+
+FM_ACT = os.path.expanduser("~/.local/bin/fm-act")
 
 
 def _load_shell_env():
@@ -73,11 +91,49 @@ _load_shell_env()
 from gi import require_version
 
 require_version("Nautilus", "4.1")
+require_version("Gtk", "4.0")
+require_version("Gdk", "4.0")
 
 from gi.repository import Gdk, GLib, GObject, Gtk, Nautilus
 
 if os.environ.get("NAUTILUS_DEBUG", "False") == "True":
     logging.basicConfig(level=logging.DEBUG)
+
+
+# ---------------------------------------------------------------------------
+# 外部程序动作表：与 Thunar uca.xml 一一对应
+#
+#   label   右键菜单文案
+#   kind    fm-act 子命令：term / warp / edit / open
+#   binary  目标程序（不存在则整条不显示）
+#   tip     悬停说明
+#
+# 平铺顺序 = RUN → EDIT → VIEW，与 Thunar 现状一致（Run in / Edit in 不平铺成子菜单）。
+# ---------------------------------------------------------------------------
+EXTERNAL_ITEMS = [
+    ("Run in Ghostty", "term", "ghostty", "在所在目录打开 Ghostty"),
+    ("Run in Warp", "warp", "warp-terminal", "在所在目录新开 Warp 窗口（深链）"),
+    ("Edit in Cursor", "edit", "cursor", "Cursor 打开所在目录"),
+    ("Edit in Zed", "edit", "zeditor", "Zed 打开该文件"),
+    ("View in gThumb", "open", "gthumb", "gThumb 打开所在目录"),
+]
+
+# 允许「复制内容」的 MIME：与 fm-act 的判定保持一致
+COPY_CONTENT_MIMES = [
+    "application/x-shellscript",
+    "application/json",
+]
+
+
+def _which(binary):
+    """在 PATH 中查找可执行文件，返回绝对路径或 None。"""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, binary)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
 
 
 class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
@@ -99,7 +155,7 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
         self.selected_files = {}
 
         self.config = {
-            "items": {"path": True, "name": True, "content": True},
+            "items": {"path": True, "name": True, "stem": True, "dir": True, "content": True},
             "selections": {"clipboard": True, "primary": True},
             "shortcuts": {
                 "path": "<Ctrl><Shift>C",
@@ -109,18 +165,15 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
             "separator": ", ",
             "escape_value_items": False,
             "escape_value": False,
-            "name_ignore_extension": False,
         }
 
-        self.allow_copy_content = [
-            "application/x-shellscript",
-            "application/json",
-        ]
+        self.allow_copy_content = list(COPY_CONTENT_MIMES)
 
         app = Gtk.Application.get_default()
         app.connect("window-added", self._window_added)
         app.connect("window-removed", self._window_removed)
 
+    # -- 快捷键 ------------------------------------------------------------
     def _window_added(self, application, window):
         for key, shortcut_str in self.config["shortcuts"].items():
             if shortcut_str:
@@ -147,6 +200,7 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
         if len(self.selected_files[window_id]) > 0 and action_function:
             action_function(None, self.selected_files[window_id])
 
+    # -- 菜单入口 ----------------------------------------------------------
     def get_file_items(self, *args):
         files = args[-1]
         # Nautilus 每次刷新扩展菜单都会调用本接口（带当前选区），
@@ -156,7 +210,8 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
 
         app = Gtk.Application.get_default()
         window = app.get_active_window()
-        self.selected_files[window.get_id()] = files
+        if window:
+            self.selected_files[window.get_id()] = files
 
         return self._build_menu_items(files, NautilusMenu._name_tag_selected)
 
@@ -177,221 +232,134 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
 
         items = []
 
-        # ---------- Open in... 子菜单 ----------
-        edit_menu = Nautilus.Menu()
-        edit_parent = Nautilus.MenuItem(
-            name=mkname("OpenIn"),
-            label="Open in...",
-        )
-        edit_parent.set_submenu(edit_menu)
-
-        self._add_editor_items(edit_menu, files, mkname)
-        items.append(edit_parent)
+        # ---------- Run in / Edit in / View in（平铺，与 Thunar 一致） ----------
+        items.extend(self._build_external_items(files, mkname))
 
         # ---------- Copy 子菜单 ----------
-        copy_parent = Nautilus.MenuItem(
-            name=mkname("Copy"),
-            label="Copy ...",
-        )
+        copy_parent = self._build_copy_menu(files, mkname)
+        if copy_parent is not None:
+            items.append(copy_parent)
+
+        return items
+
+    # -- 外部程序动作 ------------------------------------------------------
+    def _build_external_items(self, files, mkname):
+        """生成平铺的外部程序菜单项；单选用文件路径，多选时取首个。"""
+        if not files or not os.path.exists(FM_ACT):
+            return []
+
+        path = self._local_path(files[0])
+        if path is None:  # trash://、网络 URI 等取不到本地路径时不显示
+            return []
+
+        items = []
+        for label, kind, binary, tip in EXTERNAL_ITEMS:
+            binpath = _which(binary)
+            if binpath is None:
+                continue  # 目标程序不存在 → 不生成死条目
+
+            item = Nautilus.MenuItem(name=mkname(f"ext_{kind}_{binary}"), label=label, tip=tip)
+            item.connect("activate", self._run_fm_act, kind, binpath, path)
+            items.append(item)
+        return items
+
+    @staticmethod
+    def _local_path(fileinfo):
+        """取文件的本地绝对路径；非本地（GVfs 远程、trash）返回 None。"""
+        loc = fileinfo.get_location()
+        # 有 native 路径才交给 fm-act（它只认本地路径）
+        try:
+            p = loc.get_path()
+        except Exception:
+            p = None
+        return p
+
+    def _run_fm_act(self, menu, kind, binpath, path):
+        """通过 fm-act 执行，保证与 Thunar 的 uca.xml 行为完全一致。"""
+        if kind in ("edit", "open"):
+            argv = [FM_ACT, kind, binpath, path]
+        else:  # term / warp 只接受路径
+            argv = [FM_ACT, kind, path]
+
+        cwd = path if os.path.isdir(path) else os.path.dirname(path)
+        try:
+            subprocess.Popen(argv, cwd=cwd or os.path.expanduser("~"), start_new_session=True)
+        except OSError as e:
+            logging.error("fm-act 启动失败（%s）：%s", " ".join(argv), e)
+
+    # -- Copy 子菜单 -------------------------------------------------------
+    def _build_copy_menu(self, files, mkname):
         copy_menu = Nautilus.Menu()
+        copy_parent = Nautilus.MenuItem(name=mkname("Copy"), label="Copy ...")
         copy_parent.set_submenu(copy_menu)
 
+        if not files:
+            return None
+
         plural = len(files) > 1
-        filtered_files = [
+        suffix = "s" if plural else ""
+        filtered = [
             f
             for f in files
             if f.get_mime_type() in self.allow_copy_content
-            or f.get_mime_type().startswith("text/")
+            or (f.get_mime_type() or "").startswith("text/")
         ]
 
-        if plural:
-            if self.config["items"]["path"]:
-                p = Nautilus.MenuItem(
-                    name=mkname("CopyFullName"), label="Copy Full Names"
-                )
-                p.connect("activate", self._copy_paths, files)
-                copy_menu.append_item(p)
-
-            if self.config["items"]["name"]:
-                n = Nautilus.MenuItem(
-                    name=mkname("CopyFileName"), label="Copy File Names"
-                )
-                n.connect("activate", self._copy_names, files)
-                copy_menu.append_item(n)
-
-            if self.config["items"]["path"]:
-                d = Nautilus.MenuItem(
-                    name=mkname("CopyDirPath"), label="Copy Dir Paths"
-                )
-                d.connect("activate", self._copy_dirpaths, files)
-                copy_menu.append_item(d)
-
-            if self.config["items"]["content"] and filtered_files:
-                c = Nautilus.MenuItem(
-                    name=mkname("CopyContents"), label="Copy Contents"
-                )
-                c.connect("activate", self._copy_content, filtered_files)
-                copy_menu.append_item(c)
-        else:
-            if len(files) == 0:
-                return items
-
-            if self.config["items"]["path"]:
-                p = Nautilus.MenuItem(
-                    name=mkname("CopyFullName"), label="Copy Full Name"
-                )
-                p.connect("activate", self._copy_paths, files)
-                copy_menu.append_item(p)
-
-            if self.config["items"]["name"]:
-                n = Nautilus.MenuItem(
-                    name=mkname("CopyFileName"), label="Copy File Name"
-                )
-                n.connect("activate", self._copy_names, files)
-                copy_menu.append_item(n)
-
-            if self.config["items"]["path"]:
-                d = Nautilus.MenuItem(
-                    name=mkname("CopyDirPath"), label="Copy Dir Path"
-                )
-                d.connect("activate", self._copy_dirpaths, files)
-                copy_menu.append_item(d)
-
-            if self.config["items"]["content"] and filtered_files:
-                c = Nautilus.MenuItem(
-                    name=mkname("CopyContent"), label="Copy Content"
-                )
-                c.connect("activate", self._copy_content, filtered_files)
-                copy_menu.append_item(c)
-
-        items.append(copy_parent)
-        return items
-
-    def _add_editor_items(self, menu, files, mkname):
-        if len(files) != 1:
-            return
-
-        fileinfo = files[0]
-        path = fileinfo.get_location().get_path()
-
-        # open_directory=True：右键文件时以所在目录为目标（Cursor/VSCode/gitg/Ghostty/Kitty/Warp/gThumb）
-        # extra_args：额外命令行参数
-        # cwd_flag：通过命令行参数指定工作目录的标志/前缀；为 None 时把 target 作为位置参数传入。
-        #           - Ghostty 使用 --working-directory= 显式传入工作目录
-        #           - Warp 通过 warp://action/new_window?path=<dir> URL 触发其内置 URL handler
-        #             （系统 MIME x-scheme-handler/warp 已注册到 dev.warp.Warp.desktop），强制开**新窗口**；
-        #             如果改用 /new_tab，则会复用现有窗口加 tab。
-        # 注：Cursor / VSCode 在 extra_args 里加 "-n"（--new-window）以避开其"恢复上次窗口"行为，
-        #     否则会忽略命令行路径，继续恢复上次的 workspace（实测现象：不管右键哪个目录都打开同一个项目）。
-        editors = [
-            ("Cursor", "/usr/bin/cursor", "Edit in Cursor", True, ["-n"], None),
-            ("VSCode", "/usr/bin/code", "Edit in VSCode", True, ["-n"], None),
-            ("Zed", "/usr/bin/zeditor", "Edit in Zed", False, ["-n"], None),
-            ("gitg", "/usr/bin/gitg", "Open in gitg", True, [], None),
-            #(
-            #    "Ghostty",
-            #    "/usr/bin/ghostty",
-            #    "Run in Ghostty",
-            #    True,
-            #    [],
-            #    "--working-directory=",
-            #),
-            (
-                "Kitty",
-                "/usr/bin/kitty",
-                "Run in Kitty",
-                True,
-                [],
-                "--working-directory=",
-            ),
-
-            #(
-            #    "Warp",
-            #    "/usr/bin/warp-terminal",
-            #    "Run in Warp",
-            #    True,
-            #    [],
-            #    "warp://action/new_window?path=",
-            #),
-            ("gThumb", "/usr/bin/gthumb", "View in gThumb", True, [], None),
+        entries = [
+            ("path", f"Copy Full Path{suffix}", self._copy_paths),
+            ("name", f"Copy File Name{suffix}", self._copy_names),
+            ("stem", f"Copy File Name (No Ext){suffix}", self._copy_stems),
+            ("dir", f"Copy Dir Path{suffix}", self._copy_dirpaths),
         ]
 
-        for name, cmd, label, open_directory, extra_args, cwd_flag in editors:
-            item = Nautilus.MenuItem(name=mkname(f"edit_{name}"), label=label)
-            item.connect(
-                "activate",
-                self._run_editor,
-                cmd,
-                path,
-                open_directory,
-                extra_args,
-                cwd_flag,
+        for key, label, handler in entries:
+            if not self.config["items"][key]:
+                continue
+            item = Nautilus.MenuItem(name=mkname(f"copy_{key}"), label=label)
+            item.connect("activate", handler, files)
+            copy_menu.append_item(item)
+
+        if self.config["items"]["content"] and filtered:
+            item = Nautilus.MenuItem(
+                name=mkname("copy_content"),
+                label=f"Copy Content{suffix}",
             )
-            menu.append_item(item)
+            item.connect("activate", self._copy_content, filtered)
+            copy_menu.append_item(item)
 
-    def _run_editor(
-        self, menu, cmd, path, open_directory, extra_args=None, cwd_flag=None
-    ):
-        extra_args = extra_args or []
-        if open_directory:
-            target = path if os.path.isdir(path) else os.path.dirname(path)
-        else:
-            target = path
+        if len(copy_menu.get_items()) == 0:
+            return None
+        return copy_parent
 
-        cwd = target if os.path.isdir(target) else os.path.dirname(target)
-
-        if cwd_flag:
-            # 通过命令行参数指定工作目录（如 Ghostty 的 --working-directory=/path）
-            subprocess.Popen([cmd] + extra_args + [f"{cwd_flag}{cwd}"], cwd=cwd)
-        else:
-            subprocess.Popen([cmd] + extra_args + [target], cwd=cwd)
-
-    def _get_file_abs_path(self, fileinfo):
-        return fileinfo.get_location().get_path()
+    # -- 复制实现 ----------------------------------------------------------
+    @staticmethod
+    def _abs_path(fileinfo):
+        u = urlparse(fileinfo.get_activation_uri())
+        return os.path.abspath(os.path.join(u.netloc, unquote(u.path)))
 
     def _copy_paths(self, menu, files):
-        paths = [
-            os.path.abspath(
-                os.path.join(
-                    urlparse(f.get_activation_uri()).netloc,
-                    unquote(urlparse(f.get_activation_uri()).path),
-                )
-            )
-            for f in files
-        ]
-        self._copy_value(paths)
+        self._copy_value([self._abs_path(f) for f in files])
 
     def _copy_names(self, menu, files):
-        names = [
-            unquote(os.path.basename(urlparse(f.get_activation_uri()).path))
-            for f in files
-        ]
-        if self.config["name_ignore_extension"]:
-            names = [os.path.splitext(n)[0] for n in names]
-        self._copy_value(names)
+        self._copy_value([os.path.basename(self._abs_path(f)) for f in files])
+
+    def _copy_stems(self, menu, files):
+        self._copy_value(
+            [os.path.splitext(os.path.basename(self._abs_path(f)))[0] for f in files]
+        )
+
+    def _copy_dirpaths(self, menu, files):
+        self._copy_value([os.path.dirname(self._abs_path(f)) for f in files])
 
     def _copy_content(self, menu, files):
         content = []
         for f in files:
-            p = urlparse(f.get_activation_uri())
-            p = os.path.abspath(os.path.join(p.netloc, unquote(p.path)))
-            with open(p, "r") as fh:
-                content.append(fh.read())
+            try:
+                with open(self._abs_path(f), "r") as fh:
+                    content.append(fh.read())
+            except OSError as e:
+                logging.error("读取失败 %s：%s", self._abs_path(f), e)
         self._copy_value(content)
-
-    def _copy_dirpaths(self, menu, files):
-        dirs = [
-            os.path.dirname(
-                os.path.abspath(
-                    os.path.join(
-                        urlparse(f.get_activation_uri()).netloc,
-                        unquote(urlparse(f.get_activation_uri()).path),
-                    )
-                )
-            )
-            for f in files
-        ]
-        self._copy_value(dirs)
 
     def _copy_value(self, value):
         if not value:
