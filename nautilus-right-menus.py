@@ -17,10 +17,9 @@
 """
 import logging
 import os
-import re
 import shlex
 import subprocess
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 
 def _load_shell_env():
@@ -111,10 +110,22 @@ if os.environ.get("NAUTILUS_DEBUG", "False") == "True":
 # ---------------------------------------------------------------------------
 EXTERNAL_ITEMS = [
     ("Run in Ghostty", "term", "ghostty", "在所在目录打开 Ghostty"),
-    ("Run in Warp", "warp", "warp-terminal", "在所在目录新开 Warp 窗口（深链）"),
     ("Edit in VSCode", "edit", "code", "VS Code (OSS) 打开所在目录"),
     ("Edit in Zed", "edit_file", "zeditor", "Zed 打开该文件"),
+    ("Edit in Winc", "winc", "winc", "Winc 打开目录或文本文件"),
     ("View in gThumb", "open", "gthumb", "gThumb 打开所在目录"),
+]
+
+# Winc 的打开范围：目录 + 文本类文件。text/* 由前缀判断，其余按精确 MIME
+# （与 /usr/share/applications/winc.desktop 的 MimeType 保持一致）。
+WINC_OPEN_MIMES = [
+    "application/json",
+    "application/javascript",
+    "application/x-shellscript",
+    "application/x-yaml",
+    "application/toml",
+    "application/xml",
+    "application/x-winc-project",
 ]
 
 # 允许「复制内容」的 MIME：text/* 由前缀判断，其余按精确类型
@@ -140,43 +151,14 @@ def _dir_of(path):
     return path if os.path.isdir(path) else os.path.dirname(path)
 
 
-def _warp_scheme():
-    """从 Warp 自己的 desktop 项读出 URL scheme（随 channel 变化，不能写死）。
-
-    Warp 的深链解析会硬校验 scheme == ChannelState::url_scheme()，
-    不匹配只记一条 warn 然后忽略：
-      stable → warp     oss → warposs     preview → warppreview
-      dev    → warpdev  local → warplocal   integration → warpintegration
-    """
-    candidates = [
-        "/usr/share/applications/dev.warp.Warp.desktop",
-        os.path.join(
-            os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
-            "applications/dev.warp.Warp.desktop",
-        ),
-    ]
-    for f in candidates:
-        if not os.path.isfile(f):
-            continue
-        try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    m = re.match(r"^MimeType=.*x-scheme-handler/([A-Za-z0-9]+)", line)
-                    if m:
-                        return m.group(1)
-        except OSError:
-            continue
-    return "warp"
-
-
 def _build_argv(kind, binary, path):
     """按行为类型拼出最终命令行。
 
     kind:
       term       终端在所在目录打开
-      warp       Warp 深链，在所在目录新开窗口
       edit       编辑器打开所在目录（-n 新窗口）
       edit_file  编辑器直接打开目标文件（-n 新窗口）
+      winc       Winc 直接打开目录或文本文件（无新增窗口参数）
       open       查看器打开所在目录
     """
     if kind == "term":
@@ -184,20 +166,14 @@ def _build_argv(kind, binary, path):
         # 里的空格分隔会被静默忽略并回落成继承当前进程 cwd。
         return [binary, f"--working-directory={_dir_of(path)}"]
 
-    if kind == "warp":
-        # Warp 没有 --working-directory / -C 之类的启动参数，且把命令行参数一律当成
-        # URL：直接传目录只会落到「已有窗口加一个 tab」。要在指定目录**开新窗口**
-        # 只能发自定义协议深链：<scheme>://action/new_window?path=<绝对路径>
-        # 源码依据 app/src/uri/mod.rs 的 Action::NewWindow -> open_file(None, path)
-        # -> root_view:open_new_from_path。仓库里已有实例时由 D-Bus 转发给旧进程。
-        target = os.path.abspath(_dir_of(path))
-        return [binary, f"{_warp_scheme()}://action/new_window?path={quote(target, safe='/')}"]
-
     if kind == "edit":
         return [binary, "-n", _dir_of(path)]
 
     if kind == "edit_file":
         return [binary, "-n", path]
+
+    if kind == "winc":
+        return [binary, path]
 
     if kind == "open":
         return [binary, _dir_of(path)]
@@ -326,11 +302,21 @@ class NautilusMenu(GObject.GObject, Nautilus.MenuProvider):
             binpath = _which(binary)
             if binpath is None:
                 continue  # 目标程序不存在 → 不生成死条目
+            if kind == "winc" and not self._is_winc_target(files[0], path):
+                continue  # Winc 只对目录和文本文件显示
 
             item = Nautilus.MenuItem(name=mkname(f"ext_{kind}_{binary}"), label=label, tip=tip)
             item.connect("activate", self._run_external, kind, binpath, path)
             items.append(item)
         return items
+
+    @staticmethod
+    def _is_winc_target(fileinfo, path):
+        """目录或文本类文件 → Winc 可打开。"""
+        if os.path.isdir(path):
+            return True
+        mime = fileinfo.get_mime_type() or ""
+        return mime.startswith("text/") or mime in WINC_OPEN_MIMES
 
     @staticmethod
     def _local_path(fileinfo):

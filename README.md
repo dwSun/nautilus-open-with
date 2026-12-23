@@ -47,9 +47,9 @@ EXTERNAL_ITEMS  ──►  _build_argv()  ──►  ghostty / code / zeditor / 
 | kind | 拼出的命令行 | 说明 |
 |------|--------------|------|
 | `term` | `<ghostty> --working-directory=<目录>` | 终端在所在目录打开 |
-| `warp` | `<warp-terminal> <scheme>://action/new_window?path=<目录>` | Warp 深链，在所在目录新开窗口 |
 | `edit` | `<code> -n <目录>` | 编辑器打开所在目录 |
 | `edit_file` | `<zeditor> -n <路径>` | 编辑器直开目标文件本身 |
+| `winc` | `<winc> <路径>` | Winc 直开目录或文本文件 |
 | `open` | `<gthumb> <目录>` | 查看器打开所在目录 |
 
 ---
@@ -59,13 +59,13 @@ EXTERNAL_ITEMS  ──►  _build_argv()  ──►  ghostty / code / zeditor / 
 | 右键菜单文案 | 适用对象 | 调用的程序 |
 |-------------|----------|------------|
 | **Run in Ghostty** | 文件、文件夹、空白处 | `ghostty --working-directory=<目录>` |
-| **Run in Warp** | 同上 | `warp-terminal <scheme>://action/new_window?path=<目录>` |
 | **Edit in VSCode** | 同上 | `code -n <目录>`（Code - OSS） |
 | **Edit in Zed** | 同上 | `zeditor -n <路径>` |
+| **Edit in Winc** | 文件夹、文本类文件、空白处 | `winc <路径>` |
 | **View in gThumb** | 同上 | `gthumb <目录>` |
 | **Copy Full Path(s) / File Name(s) / Dir Path(s) / Content(s)** | 文件、文件夹、空白处（当前目录）；支持多选 | 无（写入剪贴板） |
 
-菜单文案按动作类型分三组：**Run in**（终端：Ghostty / Warp）、**Edit in**（编辑器：VSCode / Zed）、**View in**（图片查看：gThumb）。三组都是**平铺**的，不折叠成子菜单。
+菜单文案按动作类型分三组：**Run in**（终端：Ghostty）、**Edit in**（编辑器：VSCode / Zed / Winc）、**View in**（图片查看：gThumb）。三组都是**平铺**的，不折叠成子菜单。
 
 ---
 
@@ -80,13 +80,14 @@ EXTERNAL_ITEMS  ──►  _build_argv()  ──►  ghostty / code / zeditor / 
 
 **按二进制存在性过滤**：`EXTERNAL_ITEMS` 里每个动作都会先 `which` 目标程序，程序不存在就**不生成菜单项**。所以卸载某个编辑器后，右键菜单里不会残留点了报错的死条目（历史上 gitg / gThumb 卸载后出现过残留）。
 
-**直开文件 vs 打开目录**（有意为之的设计约定）：所有外部程序动作中，**只有 Zed 会直开选中的文件本身**，其余程序（VS Code / Ghostty / Warp / gThumb）一律以选中文/当前项的**所在目录**为入口。VS Code 不直开文件是刻意的——以目录为工程入口，便于在完整目录上下文中浏览。
+**直开文件 vs 打开目录**（有意为之的设计约定）：所有外部程序动作中，**只有 Zed 与 Winc 会直开选中的文件本身**（Winc 仅限文本类文件），其余程序（VS Code / Ghostty / gThumb）一律以选中文/当前项的**所在目录**为入口。VS Code 不直开文件是刻意的——以目录为工程入口，便于在完整目录上下文中浏览。
 
 | 扩展 | 右键选中「文件夹」 | 右键选中「文件」 | 空白处右键 |
 |------|------------------|----------------|------------|
-| Run in Ghostty / Run in Warp | 在该目录打开 | 在**文件所在目录**打开 | 在当前目录打开 |
+| Run in Ghostty | 在该目录打开 | 在**文件所在目录**打开 | 在当前目录打开 |
 | Edit in VSCode | 打开该目录 | 打开**文件所在目录** | 打开当前目录 |
 | Edit in Zed | 打开该目录 | 打开**该文件** | 打开当前目录 |
+| Edit in Winc | 打开该目录 | 打开**该文件**（仅文本类） | 打开当前目录 |
 | View in gThumb | 打开该目录 | 打开**文件所在目录** | 打开当前目录 |
 
 **复制路径扩展：**
@@ -105,17 +106,7 @@ EXTERNAL_ITEMS  ──►  _build_argv()  ──►  ghostty / code / zeditor / 
 - 对文件右键时工作目录为**文件所在目录**。
 - 必须用 `--k=v` 形式；`--working-directory dir` 里的空格分隔会被静默忽略并回落成继承 cwd。
 
-### 2. 在 Warp 中运行（Run in Warp）
-
-- 命令：`warp-terminal warp://action/new_window?path=<目录路径>`
-- Warp 终端的 URL scheme 是 `warp`（系统的 MIME `x-scheme-handler/warp` 默认注册到 `dev.warp.Warp.desktop`），Warp 启动器识别 `warp://action/new_window` 路径后**始终开新窗口**，不会复用现有窗口加 tab。
-- 如果想要「在现有窗口加 tab」的行为，把 URL 改成 `warp://action/new_tab?path=<dir>` 即可。
-- 对文件右键时传 `warp://action/new_window?path=<文件路径>`，Warp 会 fallback 到**文件所在目录**作为新窗口的工作目录。
-- `/usr/bin/warp-terminal` 是个 Bash wrapper，实际调用 `/opt/warpdotdev/warp-terminal/warp`。同一个二进制默认进入 Oz CLI 模式，但只要第一个参数是 `warp://` URL，就会被分派到 URL handler（走 GUI）。
-- scheme 随安装的 channel 变化（stable → `warp`，oss → `warposs`，preview → `warppreview`…），所以 `_warp_scheme()` 直接读 Warp 自己 desktop 项的 `MimeType` 声明，不写死。
-- `warp agent ...` 子命令（`agent run` 等）与本菜单无关，那是另一套 Oz agent 功能。
-
-### 3. 在 VS Code 中编辑（Edit in VSCode）
+### 2. 在 VS Code 中编辑（Edit in VSCode）
 
 - 命令：`code -n <目录路径>`（本机 `/usr/bin/code` → `code-oss`，即 Code - OSS）
 - **只处理目录，不直开文件**：右键文件时传入该文件**所在目录**的路径，右键文件夹时传入该文件夹本身。
@@ -123,12 +114,17 @@ EXTERNAL_ITEMS  ──►  _build_argv()  ──►  ghostty / code / zeditor / 
   便于在目录上下文中浏览整个工程。
 - `-n` 即 `--new-window`：每次都新开一个窗口打开该目录。
 
-### 4. 在 Zed 中编辑（Edit in Zed）
+### 3. 在 Zed 中编辑（Edit in Zed）
 
 - 命令：`zeditor -n <路径>`
 - `-n` 参数确保以新窗口/标签页打开。
 - **文件和文件夹均可**；若为文件，直接打开该文件。
-- 这是本菜单里**唯一**会直开文件本身的程序。
+
+### 4. 在 Winc 中编辑（Edit in Winc）
+
+- 命令：`winc <路径>`
+- Winc 无新建窗口参数（`-n` 是 new-instance，不复用进程），直接传目录或文件路径即可。
+- **仅对目录和文本类文件显示**：目录、`text/*`、`application/json`、`application/javascript`、`application/x-shellscript`、`application/x-yaml`、`application/toml`、`application/xml`、`application/x-winc-project`（与 `winc.desktop` 的 MimeType 一致）；其他二进制文件不显示。
 
 ### 5. 在 gThumb 中查看（View in gThumb）
 
@@ -171,8 +167,8 @@ EXTERNAL_ITEMS  ──►  _build_argv()  ──►  ghostty / code / zeditor / 
 检查命令是否在 PATH 或固定路径：
 
 ```bash
-which code zeditor ghostty warp-terminal gthumb
-ls -l /usr/bin/code /usr/bin/zeditor /usr/bin/ghostty /usr/bin/warp-terminal /usr/bin/gthumb
+which code zeditor winc ghostty gthumb
+ls -l /usr/bin/code /usr/bin/zeditor /usr/bin/winc /usr/bin/ghostty /usr/bin/gthumb
 ```
 
 程序不在 PATH 时，扩展会**自动隐藏**对应的菜单项，不会留下死条目。
@@ -186,14 +182,14 @@ ls -l /usr/bin/code /usr/bin/zeditor /usr/bin/ghostty /usr/bin/warp-terminal /us
 ```python
 EXTERNAL_ITEMS = [
     ("Run in Ghostty", "term", "ghostty", "在所在目录打开 Ghostty"),
-    ("Run in Warp", "warp", "warp-terminal", "在所在目录新开 Warp 窗口（深链）"),
     ("Edit in VSCode", "edit", "code", "VS Code (OSS) 打开所在目录"),
-    ("Edit in Zed", "edit", "zeditor", "Zed 打开该文件"),
+    ("Edit in Zed", "edit_file", "zeditor", "Zed 打开该文件"),
+    ("Edit in Winc", "winc", "winc", "Winc 打开目录或文本文件"),
     ("View in gThumb", "open", "gthumb", "gThumb 打开所在目录"),
 ]
 ```
 
-四个字段分别是：**菜单文案** / **行为类型**（`term`/`warp`/`edit`/`edit_file`/`open`，见 `_build_argv()`）/ **目标程序名**（`which` 用的名字，不是路径）/ **悬停提示**。
+四个字段分别是：**菜单文案** / **行为类型**（`term`/`edit`/`edit_file`/`winc`/`open`，见 `_build_argv()`）/ **目标程序名**（`which` 用的名字，不是路径）/ **悬停提示**。
 
 改完保存并重启 Nautilus。
 
@@ -226,7 +222,7 @@ extensions/
 
 ## 改进备忘
 
-- [x] 全部外部程序（Ghostty / Warp / VSCode / Zed / gThumb）：支持右键文件。
+- [x] 全部外部程序（Ghostty / VSCode / Zed / Winc / gThumb）：支持右键文件。
 - [x] 按目标程序是否存在过滤菜单项，卸载后不残留死条目。
-- [x] **只有 Zed 直开文件本身**；VS Code / Ghostty / Warp / gThumb 一律以**所在目录**为入口。
+- [x] **Zed 与 Winc 直开文件本身**；VS Code / Ghostty / gThumb 一律以**所在目录**为入口。
 - [x] 外部程序动作的**定义与执行逻辑全部收进本项目**，不再依赖 `~/.local/bin/fm-act` 等外部脚本（已废弃）。
